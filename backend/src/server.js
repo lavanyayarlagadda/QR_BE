@@ -44,10 +44,23 @@ const SERVER_DOMAIN = process.env.SERVER_DOMAIN || `http://localhost:${PORT}`;
 
 // Upload PDF to S3
 app.post("/upload", upload.single("pdf"), async (req, res) => {
+  let stage = "File validation";
+
   try {
-    if (!req.file) return res.status(400).json({ error: "No file uploaded" });
+    if (!req.file) {
+      return res.status(400).json({
+        error: "No file uploaded",
+      });
+    }
+
+    console.log("File Name:", req.file.originalname);
+    console.log("File Size:", req.file.size);
+    console.log("File Type:", req.file.mimetype);
+    console.log("AWS Bucket:", process.env.AWS_BUCKET_NAME);
+    console.log("AWS Region:", process.env.AWS_REGION);
 
     const fileName = `${Date.now()}-${req.file.originalname}`;
+
     const params = {
       Bucket: process.env.AWS_BUCKET_NAME,
       Key: fileName,
@@ -55,16 +68,42 @@ app.post("/upload", upload.single("pdf"), async (req, res) => {
       ContentType: req.file.mimetype,
     };
 
-    await s3.send(new PutObjectCommand(params));
+    stage = "S3 Upload";
+    console.log("Uploading file to S3...");
 
-    // File URL through proxy
+    const result = await s3.send(
+      new PutObjectCommand(params)
+    );
+
+    console.log("S3 Upload Successful:", result);
+
+    stage = "URL Generation";
+
     const fileUrl = `${SERVER_DOMAIN}/download/${encodeURIComponent(fileName)}`;
+
+    console.log("File URL:", fileUrl);
+
+    stage = "QR Code Generation";
+
     const qrCodeDataUrl = await QRCode.toDataURL(fileUrl);
 
-    res.json({ fileUrl, qrCode: qrCodeDataUrl });
+    console.log("QR Code Generated Successfully");
+
+    return res.status(200).json({
+      fileUrl,
+      qrCode: qrCodeDataUrl,
+    });
+
   } catch (err) {
-    console.error("Upload Error:", err);
-    res.status(500).json({ error: "Upload to S3 failed" });
+    console.error("Failed Stage:", stage);
+    console.error("Error Name:", err.name);
+    console.error("Error Message:", err.message);
+    console.error("Error Metadata:", err.$metadata);
+
+    return res.status(500).json({
+      error: "File upload process failed",
+      stage,
+    });
   }
 });
 
