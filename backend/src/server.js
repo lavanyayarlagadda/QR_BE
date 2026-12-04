@@ -1,48 +1,65 @@
+
 require("dotenv").config();
 const express = require("express");
 const multer = require("multer");
 const QRCode = require("qrcode");
 const cors = require("cors");
-const {
-  S3Client,
-  PutObjectCommand,
-  GetObjectCommand,
-} = require("@aws-sdk/client-s3");
+const { createClient } = require("@supabase/supabase-js");
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
 // Allow frontend
-app.use(cors({
-  origin: "*", // change to your frontend domain in production
-  methods: ["GET", "POST", "OPTIONS"],
-  allowedHeaders: ["Content-Type"],
-}));
+app.use(
+  cors({
+    origin: "*",
+    methods: ["GET", "POST", "OPTIONS"],
+    allowedHeaders: ["Content-Type"],
+  })
+);
+
 app.use(express.json());
 
-// Check env
-if (!process.env.AWS_BUCKET_NAME || !process.env.AWS_ACCESS_KEY_ID || !process.env.AWS_SECRET_ACCESS_KEY || !process.env.AWS_REGION) {
-  console.error("❌ Missing AWS credentials or bucket info in .env");
+// Check environment variables
+if (
+  !process.env.SUPABASE_URL ||
+  !process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  !process.env.SUPABASE_BUCKET_NAME
+) {
+  console.error("Missing Supabase credentials or bucket info");
   process.exit(1);
 }
 
-// AWS S3 client
-const s3 = new S3Client({
-  region: process.env.AWS_REGION,
-  credentials: {
-    accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-  },
-});
+// Supabase client
+const supabase = createClient(
+  process.env.SUPABASE_URL,
+  process.env.SUPABASE_SERVICE_ROLE_KEY,
+  {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+  }
+);
+
+const BUCKET_NAME = process.env.SUPABASE_BUCKET_NAME;
 
 // Multer in-memory storage
 const storage = multer.memoryStorage();
-const upload = multer({ storage });
 
-// Your domain (for generating URLs)
-const SERVER_DOMAIN = process.env.SERVER_DOMAIN || `http://localhost:${PORT}`;
+const upload = multer({
+  storage,
+  limits: {
+    fileSize: 50 * 1024 * 1024, // 50 MB
+  },
+});
 
-// Upload PDF to S3
+// Your domain for generating URLs
+const SERVER_DOMAIN = (
+  process.env.SERVER_DOMAIN || `http://localhost:${PORT}`
+).replace(/\/+$/, "");
+
+// Upload PDF to Supabase
 app.post("/upload", upload.single("pdf"), async (req, res) => {
   let stage = "File validation";
 
@@ -53,33 +70,51 @@ app.post("/upload", upload.single("pdf"), async (req, res) => {
       });
     }
 
+    // Validate PDF
+    if (
+      req.file.mimetype !== "application/pdf" ||
+      req.file.buffer.subarray(0, 5).toString() !== "%PDF-"
+    ) {
+      return res.status(400).json({
+        error: "Only PDF files are allowed",
+      });
+    }
+
     console.log("File Name:", req.file.originalname);
     console.log("File Size:", req.file.size);
     console.log("File Type:", req.file.mimetype);
-    console.log("AWS Bucket:", process.env.AWS_BUCKET_NAME);
-    console.log("AWS Region:", process.env.AWS_REGION);
+    console.log("Supabase Bucket:", BUCKET_NAME);
 
-    const fileName = `${Date.now()}-${req.file.originalname}`;
-
-    const params = {
-      Bucket: process.env.AWS_BUCKET_NAME,
-      Key: fileName,
-      Body: req.file.buffer,
-      ContentType: req.file.mimetype,
-    };
-
-    stage = "S3 Upload";
-    console.log("Uploading file to S3...");
-
-    const result = await s3.send(
-      new PutObjectCommand(params)
+    const originalName = req.file.originalname.replace(
+      /[^a-zA-Z0-9._-]/g,
+      "_"
     );
 
-    console.log("S3 Upload Successful:", result);
+    const fileName = `${Date.now()}-${originalName}`;
+
+    stage = "Supabase Upload";
+
+    console.log("Uploading file to Supabase...");
+
+    const { data, error } = await supabase.storage
+      .from(BUCKET_NAME)
+      .upload(fileName, req.file.buffer, {
+        contentType: "application/pdf",
+        upsert: false,
+      });
+
+    if (error) {
+      throw error;
+    }
+
+    console.log("Supabase Upload Successful:", data);
 
     stage = "URL Generation";
 
-    const fileUrl = `${SERVER_DOMAIN}/download/${encodeURIComponent(fileName)}`;
+    // Generate URL using your existing domain
+    const fileUrl = `${SERVER_DOMAIN}/download/${encodeURIComponent(
+      fileName
+    )}`;
 
     console.log("File URL:", fileUrl);
 
@@ -93,12 +128,11 @@ app.post("/upload", upload.single("pdf"), async (req, res) => {
       fileUrl,
       qrCode: qrCodeDataUrl,
     });
-
   } catch (err) {
     console.error("Failed Stage:", stage);
     console.error("Error Name:", err.name);
     console.error("Error Message:", err.message);
-    console.error("Error Metadata:", err.$metadata);
+    console.error("Error Details:", err);
 
     return res.status(500).json({
       error: "File upload process failed",
@@ -107,28 +141,62 @@ app.post("/upload", upload.single("pdf"), async (req, res) => {
   }
 });
 
-// Proxy download route (non-expiring)
+// Public download route (non-expiring URL)
 app.get("/download/:fileName", async (req, res) => {
   try {
-    const fileName = decodeURIComponent(req.params.fileName);
+    const fileName = req.params.fileName;
 
-    const command = new GetObjectCommand({
-      Bucket: process.env.AWS_BUCKET_NAME,
-      Key: fileName,
-    });
+    console.log("Downloading file:", fileName);
 
-    const s3Object = await s3.send(command);
+    // Get public URL from Supabase
+    const { data } = supabase.storage
+      .from(BUCKET_NAME)
+      .getPublicUrl(fileName, {
+        download: true,
+      });
 
-    // Stream S3 file to client
-    res.setHeader("Content-Type", s3Object.ContentType);
-    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
-    s3Object.Body.pipe(res);
+    if (!data?.publicUrl) {
+      return res.status(404).json({
+        error: "Download URL unavailable",
+      });
+    }
+
+    // Redirect to Supabase download URL
+    return res.redirect(302, data.publicUrl);
   } catch (err) {
     console.error("Download Error:", err);
-    res.status(500).json({ error: "Failed to fetch file from S3" });
+
+    return res.status(500).json({
+      error: "Failed to fetch file from Supabase",
+    });
   }
 });
 
+// Health check route
+app.get("/", (req, res) => {
+  return res.status(200).json({
+    message: "Server is running successfully",
+    storage: "Supabase",
+  });
+});
+
+// Multer error handling
+app.use((err, req, res, next) => {
+  if (err instanceof multer.MulterError) {
+    return res.status(400).json({
+      error: err.message,
+    });
+  }
+
+  console.error("Server Error:", err);
+
+  return res.status(500).json({
+    error: "Internal Server Error",
+  });
+});
+
+// Start server
 app.listen(PORT, () => {
-  console.log(`🚀 Server running at ${SERVER_DOMAIN}`);
+  console.log(`Server running at ${SERVER_DOMAIN}`);
+  console.log(`Supabase Bucket: ${BUCKET_NAME}`);
 });
